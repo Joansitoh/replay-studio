@@ -80,6 +80,8 @@ struct State {
     request: u32,
     /// The last thing that went wrong, as a translation key.
     message: Option<&'static str>,
+    /// Recordings a page holds on the screen as last drawn.
+    rows: usize,
     /// Whether the last tick saw a recording being finalized.
     finalizing: bool,
 }
@@ -133,7 +135,8 @@ impl ReplayStudio {
                 Ok(())
             }
             Action::NextPage => {
-                state.page = (state.page + 1).min(view::pages(state.recordings.len()) - 1);
+                let last = view::pages(state.recordings.len(), state.rows) - 1;
+                state.page = (state.page + 1).min(last);
                 Ok(())
             }
             Action::Refresh => {
@@ -234,7 +237,9 @@ impl Hooks for ReplayStudio {
         if state.refresh {
             state.refresh = false;
             state.recordings = host.recordings();
-            state.page = state.page.min(view::pages(state.recordings.len()) - 1);
+            state.page = state
+                .page
+                .min(view::pages(state.recordings.len(), state.rows) - 1);
         }
     }
 
@@ -265,8 +270,13 @@ impl Hooks for ReplayStudio {
         let replay = host.replay_state();
         let recording = host.recording_status();
         let mut state = self.state();
+        state.rows = view::page_rows(height, replay.is_some());
+        state.page = state
+            .page
+            .min(view::pages(state.recordings.len(), state.rows) - 1);
         let slots = view::slots(&Input {
             width,
+            height,
             replay: replay.as_ref(),
             recording: &recording,
             recordings: &state.recordings,
@@ -289,14 +299,14 @@ impl Hooks for ReplayStudio {
         }
         if state.recordings.is_empty() {
             let empty = translated(host, "replay_studio.empty");
-            let y = if replay.is_some() { 116.0 } else { 76.0 };
+            let y = view::list_top(replay.is_some()) + 6.0;
             event.draw.text(&empty, [x, y], 0xFFA0_A0A0, true);
         }
         if let Some(key) = state.message {
             let text = translated(host, key);
             event
                 .draw
-                .text(&text, [x, height - 30.0], 0xFFFF_6060, true);
+                .text(&text, [x, view::message_y(height)], 0xFFFF_6060, true);
         }
         // A refused label is not drawn; the buttons still take clicks.
         let _ = state

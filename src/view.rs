@@ -3,8 +3,10 @@
 
 use mod_api::{RecordingInfo, RecordingStatus, ReplayState, Text};
 
-/// Rows of recordings shown at once.
-pub const PAGE_ROWS: usize = 6;
+/// The most rows of recordings shown at once, on a tall screen.
+pub const MAX_ROWS: usize = 8;
+/// One row of the recordings list: a button and its gap.
+const ROW: f32 = 22.0;
 /// How far the seek buttons move the clock.
 pub const SEEK_STEP_MS: u32 = 10_000;
 /// The playback speeds the speed buttons step through.
@@ -42,6 +44,7 @@ pub struct Slot {
 /// What the screen shows, read from the game each frame.
 pub struct Input<'a> {
     pub width: f32,
+    pub height: f32,
     pub replay: Option<&'a ReplayState>,
     pub recording: &'a RecordingStatus,
     pub recordings: &'a [RecordingInfo],
@@ -91,9 +94,30 @@ pub fn seek_target(position_ms: u32, duration_ms: u32, forward: bool) -> u32 {
     }
 }
 
-/// How many pages `count` recordings take (one when there are none).
-pub fn pages(count: usize) -> usize {
-    count.div_ceil(PAGE_ROWS).max(1)
+/// How many pages `count` recordings take at `rows` a page (one when there are none).
+pub fn pages(count: usize, rows: usize) -> usize {
+    count.div_ceil(rows.max(1)).max(1)
+}
+
+/// Where the bottom row of buttons sits on a screen `height` GUI pixels high.
+pub fn footer_y(height: f32) -> f32 {
+    (height - 28.0).floor()
+}
+
+/// Where the refusal line sits: just above the bottom row.
+pub fn message_y(height: f32) -> f32 {
+    footer_y(height) - 12.0
+}
+
+/// Where the recordings list starts: under the playback controls while a replay plays.
+pub fn list_top(replay_open: bool) -> f32 {
+    if replay_open { 110.0 } else { 70.0 }
+}
+
+/// How many recordings fit between the list's top and the refusal line (at least one).
+pub fn page_rows(height: f32, replay_open: bool) -> usize {
+    let room = message_y(height) - 2.0 - list_top(replay_open);
+    ((room / ROW).floor().max(1.0) as usize).min(MAX_ROWS)
 }
 
 /// A translated line: its key and the values for its `%s` placeholders.
@@ -152,7 +176,8 @@ pub fn fill(template: &str, args: &[String]) -> String {
     out
 }
 
-/// Every button, top to bottom, on a screen `width` GUI pixels wide. Rows start at y 40.
+/// Every button, top to bottom, on a screen `width` by `height` GUI pixels. Rows start at y 40;
+/// the bottom row stays on the screen however short it is.
 pub fn slots(input: &Input<'_>) -> Vec<Slot> {
     let x = (input.width / 2.0 - 150.0).floor();
     let mut out = Vec::new();
@@ -174,7 +199,7 @@ pub fn slots(input: &Input<'_>) -> Vec<Slot> {
     let can_record = running || (input.replay.is_none() && !input.recording.finalizing);
     push([x + 200.0, 40.0, 100.0, 20.0], tr(key), can_record, action);
 
-    let mut y = 70.0;
+    let mut y = list_top(false);
     if let Some(state) = input.replay {
         let w = 46.0;
         let (key, action) = if state.paused {
@@ -202,13 +227,14 @@ pub fn slots(input: &Input<'_>) -> Vec<Slot> {
                 action,
             );
         }
-        y += 40.0;
+        y = list_top(true);
     }
 
     // The recordings, one page of them; opening one is refused during a recording.
-    let first = input.page * PAGE_ROWS;
+    let rows = page_rows(input.height, input.replay.is_some());
+    let first = input.page * rows;
     let can_open = !input.recording.active;
-    for info in input.recordings.iter().skip(first).take(PAGE_ROWS) {
+    for info in input.recordings.iter().skip(first).take(rows) {
         let label = Text::literal(format!(
             "{}  ({}, {})",
             info.name,
@@ -221,10 +247,10 @@ pub fn slots(input: &Input<'_>) -> Vec<Slot> {
             can_open,
             Action::Open(info.id.clone()),
         );
-        y += 22.0;
+        y += ROW;
     }
-    y = y.max(40.0 + 30.0 + (PAGE_ROWS as f32) * 22.0) + 8.0;
-    let last = pages(input.recordings.len()) - 1;
+    let y = footer_y(input.height);
+    let last = pages(input.recordings.len(), rows) - 1;
     let foot = [
         (
             tr("replay_studio.previous"),
@@ -238,16 +264,11 @@ pub fn slots(input: &Input<'_>) -> Vec<Slot> {
         ),
         (tr("replay_studio.refresh"), true, Action::Refresh),
         (tr("replay_studio.open_folder"), true, Action::OpenFolder),
+        (tr("gui.done"), true, Action::Done),
     ];
     for (i, (label, active, action)) in foot.into_iter().enumerate() {
-        push([x + i as f32 * 76.0, y, 72.0, 20.0], label, active, action);
+        push([x + i as f32 * 61.0, y, 56.0, 20.0], label, active, action);
     }
-    push(
-        [x + 100.0, y + 28.0, 100.0, 20.0],
-        tr("gui.done"),
-        true,
-        Action::Done,
-    );
     out
 }
 
@@ -297,8 +318,24 @@ mod tests {
 
     #[test]
     fn pages_round_up() {
-        assert_eq!(pages(0), 1);
-        assert_eq!(pages(6), 1);
-        assert_eq!(pages(7), 2);
+        assert_eq!(pages(0, 6), 1);
+        assert_eq!(pages(6, 6), 1);
+        assert_eq!(pages(7, 6), 2);
+    }
+
+    #[test]
+    fn the_list_fits_above_the_bottom_row() {
+        // 240 is the GUI height of a 1280x720 window at GUI scale 3.
+        for height in [240.0, 270.0, 360.0, 540.0] {
+            for replay in [false, true] {
+                let rows = page_rows(height, replay);
+                let list_end = list_top(replay) + rows as f32 * ROW;
+                assert!(
+                    rows >= 1 && list_end <= message_y(height),
+                    "{height} {replay}"
+                );
+                assert!(footer_y(height) + 20.0 <= height, "{height}");
+            }
+        }
     }
 }
