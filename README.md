@@ -12,10 +12,6 @@ timeline, free camera and camera paths arrive in later steps, tracked in
 
 ## Build
 
-This step uses the recording and recordings-list calls of the mod API (horizon-rust/horizon#19244, #19245), which
-no published SDK carries yet: the newest is `sdk-f1bb66f` (Nightly 2026-11-22). The pin in `Cargo.toml` moves to
-the first SDK that has them (`cargo horizon-mod update`), and CI builds once it does.
-
 Builds run in CI (`.github/workflows/ci.yml`): format, clippy, tests and the wasm `.hmod`, kept as an artifact.
 Locally, with `cargo-horizon-mod` installed from the pinned SDK build in `Cargo.toml`:
 
