@@ -4,7 +4,9 @@ The replay editor for [Horizon](https://github.com/horizon-rust/horizon), as a s
 (`kind = "mod"`). Recording, `.mcpr` files and playback stay in the game; this mod drives them through the replay
 calls of `horizon-mod-api` and draws the editor: recordings browser, timeline, free camera and camera paths.
 
-Work in progress: this first version only registers its key (F8 by default). The editor arrives in steps, tracked in
+Work in progress. F8 (rebindable in Controls) opens the studio screen: the recordings browser (open a recording,
+the recordings folder), record and stop, and while a replay plays, pause, seek by 10 s, speed and close. The
+timeline, free camera and camera paths arrive in later steps, tracked in
 [horizon-rust/horizon#15406](https://github.com/horizon-rust/horizon/issues/15406) and
 [#18628](https://github.com/horizon-rust/horizon/issues/18628).
 
