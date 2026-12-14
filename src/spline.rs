@@ -28,9 +28,10 @@ pub struct CameraKeyframe {
 }
 
 impl CameraKeyframe {
-    /// The keyframe's rotation: yaw about Y, then pitch about X, then roll about Z.
+    /// The keyframe's rotation as vanilla's camera builds it (`Camera.setRotation`:
+    /// `rotationYXZ(π - yaw, -pitch, roll)`), so it turns -Z to where the camera looks.
     pub fn rotation(&self) -> Quat {
-        Quat::from_rotation_y(-self.yaw.to_radians())
+        Quat::from_rotation_y(std::f32::consts::PI - self.yaw.to_radians())
             * Quat::from_rotation_x(-self.pitch.to_radians())
             * Quat::from_rotation_z(self.roll.to_radians())
     }
@@ -162,7 +163,8 @@ fn euler(q: Quat, yaw1: f32, yaw2: f32) -> (f32, f32, f32) {
     let forward = q * Vec3::new(0.0, 0.0, -1.0);
     let pitch = -forward.y.asin().to_degrees();
     let mean = (yaw1 + yaw2) * 0.5;
-    let mut yaw = (-forward.x).atan2(-forward.z).to_degrees();
+    // Yaw 0 looks along +Z and 90 along -X, as the game's.
+    let mut yaw = (-forward.x).atan2(forward.z).to_degrees();
     while yaw - mean > 180.0 {
         yaw -= 360.0;
     }
@@ -232,6 +234,25 @@ mod tests {
         assert!((mid.fov - 75.0).abs() < 1e-3);
         // Outside the keyframes the camera holds the nearest one.
         assert_eq!(track.evaluate(9000).unwrap().position.x, 20.0);
+    }
+
+    #[test]
+    fn views_look_where_the_game_looks() {
+        // Vanilla: yaw 0 looks along +Z, yaw 90 along -X, pitch 90 straight down.
+        let ahead = |yaw: f32, pitch: f32| {
+            let k = key(0, [0.0; 3], yaw, pitch, 70.0);
+            let corners: Vec<DVec3> = frustum_lines(&k).iter().take(4).map(|l| l.1).collect();
+            corners.iter().sum::<DVec3>() / 4.0
+        };
+        assert!(ahead(0.0, 0.0).z > 0.99);
+        assert!(ahead(90.0, 0.0).x < -0.99);
+        assert!(ahead(0.0, 90.0).y < -0.99);
+        // Between a view along +Z and one along -X, the path turns through yaw 45.
+        let mut track = CameraTrack::default();
+        track.insert(key(0, [0.0; 3], 0.0, 0.0, 70.0));
+        track.insert(key(1000, [0.0; 3], 90.0, 0.0, 70.0));
+        let mid = track.evaluate(500).unwrap();
+        assert!((mid.yaw - 45.0).abs() < 1e-2 && mid.pitch.abs() < 1e-2);
     }
 
     #[test]
