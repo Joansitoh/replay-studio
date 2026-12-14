@@ -101,6 +101,9 @@ struct State {
     browsing: bool,
     /// Open the editor's screen as soon as no other screen is in the way.
     show_editor: bool,
+    /// The player hid the editor (P or F8); otherwise it comes back whenever the game closes it,
+    /// as a seek backwards does when it rebuilds the replay's world.
+    hidden: bool,
     /// When the camera path last changed without being written into the replay.
     unsaved_since: Option<u64>,
     /// The view the game placed this frame, before the free camera replaced it: the player's.
@@ -294,6 +297,7 @@ impl ReplayStudio {
                 Ok(())
             }
             Effect::Hide => {
+                state.hidden = true;
                 self.save(host, state);
                 host.mod_screen_close(ID);
                 Ok(())
@@ -400,10 +404,18 @@ impl Hooks for ReplayStudio {
         if host.consume_click(ID, KEY_OPEN) {
             if state.editor.is_some() {
                 state.show_editor = true;
+                state.hidden = false;
             } else if host.mod_screen_open(ID) {
                 state.refresh = true;
                 state.message = None;
             }
+        }
+        if state.editor.is_some()
+            && !state.hidden
+            && host.mod_screen().is_none()
+            && host.current_screen().is_none()
+        {
+            state.show_editor = true;
         }
         // A replay's editor opens once its world is in place, and again on the open key.
         if state.show_editor && state.editor.is_some() && host.mod_screen_open(ID) {
@@ -458,6 +470,7 @@ impl Hooks for ReplayStudio {
         state.unsaved_since = None;
         state.browsing = false;
         state.show_editor = true;
+        state.hidden = false;
     }
 
     fn replay_advanced(&self, host: &mut dyn ClientHost, _: &mut ReplayAdvancedEvent) {
@@ -485,6 +498,7 @@ impl Hooks for ReplayStudio {
         state.effects.clear();
         state.browsing = false;
         state.show_editor = false;
+        state.hidden = false;
         state.unsaved_since = None;
         state.last_frame = None;
     }
