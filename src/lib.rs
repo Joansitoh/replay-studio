@@ -5,6 +5,7 @@
 //! (record and stop, open a replay); a replay opens the editor over it: the top bar, the timeline,
 //! the free camera and camera paths, saved in the replay as the built-in Studio saves them.
 
+mod commands;
 mod editor;
 mod freecam;
 mod spline;
@@ -15,8 +16,9 @@ use glam::DVec3;
 use mod_api::client::widgets::{Button, Outcome, WidgetId, Widgets};
 use mod_api::{
     CameraDetachedEvent, CameraPoseEvent, CameraRollEvent, ClientHost, ClientTickPreEvent,
-    ComputeFovEvent, Flow, Hooks, KeyConflictContext, KeyRegistration, PlayerTurnEvent,
-    RecordingError, RecordingInfo, Registrar, RegistrationContext, RenderHandEvent,
+    CommandEvent, ComputeFovEvent, Flow, Hooks, KeyConflictContext, KeyRegistration,
+    PlayerTurnEvent, REPLAY_MAX_SPEED, REPLAY_MIN_SPEED, RecordingError, RecordingInfo,
+    RegisterClientCommandsEvent, Registrar, RegistrationContext, RenderHandEvent,
     ReplayAdvancedEvent, ReplayClosedEvent, ReplayEditError, ReplayError, ReplayOpenFailedEvent,
     ReplayOpenedEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
     ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
@@ -323,6 +325,132 @@ impl ReplayStudio {
         }
     }
 
+    /// Runs a `/replaystudio` command; answers the chat line that says how it went.
+    fn run(
+        &self,
+        host: &mut dyn ClientHost,
+        state: &mut State,
+        command: commands::Command,
+    ) -> view::Line {
+        use commands::Command as C;
+        let none = Vec::new;
+        // A camera command needs the editor of an open replay.
+        let editing = matches!(
+            command,
+            C::Freecam(_) | C::AddKeyframe | C::RemoveKeyframe(_) | C::ClearKeyframes | C::Path(_)
+        );
+        if editing && state.editor.is_none() {
+            return ("replay_studio.command.replay_required", none());
+        }
+        let now = host.millis();
+        match command {
+            C::Usage => ("replay_studio.command.usage", none()),
+            C::RecordStart(name) => match host.recording_start(name.as_deref()) {
+                Ok(id) => ("replay_studio.command.record.started", vec![id]),
+                Err(e) => (recording_error(e), none()),
+            },
+            C::RecordStop => match host.recording_stop() {
+                Ok(id) => ("replay_studio.command.record.stopped", vec![id]),
+                Err(e) => (recording_error(e), none()),
+            },
+            C::RecordStatus => view::recording_line(&host.recording_status()),
+            C::Open(id) => match host.replay_open(&id) {
+                Ok(request) => {
+                    state.request = request;
+                    ("replay_studio.command.replay.opening", vec![id])
+                }
+                Err(e) => (replay_error(e), none()),
+            },
+            C::Pause => replied(host.replay_pause(), "replay_studio.command.replay.paused"),
+            C::Resume => replied(host.replay_resume(), "replay_studio.command.replay.resumed"),
+            C::Speed(speed) if !(REPLAY_MIN_SPEED..=REPLAY_MAX_SPEED).contains(&speed) => {
+                let range = vec![REPLAY_MIN_SPEED.to_string(), REPLAY_MAX_SPEED.to_string()];
+                ("replay_studio.command.replay.speed_invalid", range)
+            }
+            C::Speed(speed) => match host.replay_set_speed(speed) {
+                Ok(()) => (
+                    "replay_studio.command.replay.speed",
+                    vec![speed.to_string()],
+                ),
+                Err(e) => (replay_error(e), none()),
+            },
+            C::Seek(ms) => match host.replay_seek(ms) {
+                Ok(()) => (
+                    "replay_studio.command.replay.seeked",
+                    vec![view::clock(ms.into())],
+                ),
+                Err(e) => (replay_error(e), none()),
+            },
+            C::ReplayStatus => match host.replay_state() {
+                Some(replay) => view::replay_line(&replay),
+                None => ("replay_studio.error.not_open", none()),
+            },
+            C::CloseReplay => {
+                self.save(host, state);
+                replied(host.replay_close(), "replay_studio.command.replay.closed")
+            }
+            C::Freecam(on) => {
+                if state.freecam().is_some() != on {
+                    self.apply(host, state, Effect::ToggleFreecam);
+                }
+                if on {
+                    ("replay_studio.command.freecam.on", none())
+                } else {
+                    ("replay_studio.command.freecam.off", none())
+                }
+            }
+            C::AddKeyframe => {
+                self.apply(host, state, Effect::AddKeyframe);
+                let at = state.editor.as_ref().map_or(0, |e| e.position_ms);
+                (
+                    "replay_studio.command.keyframe.added",
+                    vec![view::clock(at.into())],
+                )
+            }
+            C::RemoveKeyframe(index) => {
+                if state
+                    .editor
+                    .as_mut()
+                    .is_some_and(|e| e.remove_keyframe(index))
+                {
+                    state.unsaved_since.get_or_insert(now);
+                    (
+                        "replay_studio.command.keyframe.removed",
+                        vec![index.to_string()],
+                    )
+                } else {
+                    ("replay_studio.command.keyframe.index_invalid", none())
+                }
+            }
+            C::ClearKeyframes => {
+                if let Some(editor) = state.editor.as_mut() {
+                    editor.project.track.keyframes.clear();
+                    editor.selected_keyframe = None;
+                    editor.freecam.locked_to_path = false;
+                }
+                state.unsaved_since.get_or_insert(now);
+                ("replay_studio.command.keyframe.cleared", none())
+            }
+            C::Path(lock) => {
+                let Some(editor) = state.editor.as_mut() else {
+                    return ("replay_studio.command.replay_required", none());
+                };
+                if lock && editor.project.track.keyframes.is_empty() {
+                    ("replay_studio.command.path.needs_keyframes", none())
+                } else {
+                    if editor.freecam.locked_to_path != lock {
+                        editor.toggle_lock();
+                    }
+                    if lock {
+                        ("replay_studio.command.path.locked", none())
+                    } else {
+                        ("replay_studio.command.path.unlocked", none())
+                    }
+                }
+            }
+        }
+    }
+
     /// Writes the camera path into the replay, if it changed since it was last written.
     fn save(&self, host: &mut dyn ClientHost, state: &mut State) {
         let (Some(editor), Some(_)) = (&state.editor, state.unsaved_since) else {
@@ -342,6 +470,23 @@ impl ReplayStudio {
         // The path stays unsaved, and the next tick past the delay tries again.
         state.unsaved_since = Some(host.millis());
     }
+}
+
+/// The recording whose row the pointer is over, in the browser.
+fn hovered(state: &State, at: [f32; 2]) -> Option<&RecordingInfo> {
+    let id = state
+        .screen
+        .actions
+        .iter()
+        .find_map(|(_, action, r)| match action {
+            Action::Open(id)
+                if at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3] =>
+            {
+                Some(id)
+            }
+            _ => None,
+        })?;
+    state.recordings.iter().find(|info| &info.id == id)
 }
 
 impl State {
@@ -400,6 +545,29 @@ impl Hooks for ReplayStudio {
                 .label("key.replay_studio.open")
                 .context(KeyConflictContext::InGame),
         );
+    }
+
+    fn register_client_commands(
+        &self,
+        _: &mut dyn ClientHost,
+        event: &mut RegisterClientCommandsEvent<'_>,
+    ) {
+        event.commands.extend(
+            commands::USAGES
+                .iter()
+                .map(|&usage| mod_api::Command::new(usage)),
+        );
+    }
+
+    fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+        let Some(command) = commands::parse(event.command) else {
+            return Flow::Continue;
+        };
+        let mut guard = self.state();
+        let (key, args) = self.run(host, &mut guard, command);
+        let args = args.into_iter().map(Text::literal).collect();
+        let _ = host.chat_line(Text::translate(key, args));
+        Flow::Cancel
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
@@ -565,6 +733,11 @@ impl Hooks for ReplayStudio {
             event
                 .draw
                 .text(&text, [x, view::message_y(height)], 0xFFFF_6060, true);
+        } else if let Some(info) = hovered(state, event.screen.mouse) {
+            let text = line(host, view::details_line(info));
+            event
+                .draw
+                .text(&text, [x, view::message_y(height)], 0xFFA0_A0A0, true);
         }
         // A refused label is not drawn; the buttons still take clicks.
         let _ = state
@@ -876,4 +1049,12 @@ fn world_line(from: DVec3, to: DVec3, color: u32) -> WorldLine {
         2.0,
         WorldDepth::Tested,
     )
+}
+
+/// The answer to a playback call: `done` when it went through, else why not.
+fn replied(result: Result<(), ReplayError>, done: &'static str) -> view::Line {
+    match result {
+        Ok(()) => (done, Vec::new()),
+        Err(e) => (replay_error(e), Vec::new()),
+    }
 }
