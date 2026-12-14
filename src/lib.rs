@@ -303,6 +303,12 @@ impl ReplayStudio {
                 state.refresh = true;
                 Ok(())
             }
+            Effect::ShowSpeed(speed) => {
+                let template = translated(host, "replay_studio.freecam.speed");
+                let text = view::fill(&template, &[format!("{speed:.1}")]);
+                let _ = host.show_action_bar(Text::literal(text));
+                Ok(())
+            }
             Effect::CloseReplay => {
                 self.save(host, state);
                 host.replay_close().map_err(replay_error)
@@ -602,10 +608,12 @@ impl Hooks for ReplayStudio {
         let mut guard = self.state();
         let state = &mut *guard;
         let (width, browsing) = (state.size[0], state.browsing);
-        match state.editor.as_mut().filter(|_| !browsing) {
-            Some(editor) if editor.mouse_dragged(event.screen.mouse, width) => Flow::Cancel,
-            _ => Flow::Continue,
-        }
+        let taken = state
+            .editor
+            .as_mut()
+            .filter(|_| !browsing)
+            .is_some_and(|editor| editor.mouse_dragged(event.screen.mouse, width));
+        if taken { Flow::Cancel } else { Flow::Continue }
     }
 
     fn screen_mouse_scrolled_pre(
@@ -624,9 +632,8 @@ impl Hooks for ReplayStudio {
         if let Some(editor) = state.editor.as_mut().filter(|e| e.freecam.active) {
             let steps = event.scroll[1].signum() as i32;
             editor.freecam.adjust_speed(steps);
-            let speed = format!("{:.1}", editor.freecam.speed);
-            let template = translated(host, "replay_studio.freecam.speed");
-            let _ = host.show_action_bar(Text::literal(view::fill(&template, &[speed])));
+            let speed = editor.freecam.speed;
+            state.effects.push(Effect::ShowSpeed(speed));
         }
         Flow::Cancel
     }
@@ -826,7 +833,7 @@ fn path_lines(editor: &Editor) -> Vec<WorldLine> {
         let step = (span / 2000).max(50);
         let points = editor.project.track.sample_path(step);
         for pair in points.windows(2) {
-            lines.push(line(pair[0], pair[1], PATH));
+            lines.push(world_line(pair[0], pair[1], PATH));
         }
     }
     for (i, k) in keys.iter().enumerate() {
@@ -836,14 +843,14 @@ fn path_lines(editor: &Editor) -> Vec<WorldLine> {
             VIEW
         };
         for (from, to, notch) in spline::frustum_lines(k) {
-            lines.push(line(from, to, if notch { NOTCH } else { color }));
+            lines.push(world_line(from, to, if notch { NOTCH } else { color }));
         }
     }
     lines.truncate(MAX_LINES);
     lines
 }
 
-fn line(from: DVec3, to: DVec3, color: u32) -> WorldLine {
+fn world_line(from: DVec3, to: DVec3, color: u32) -> WorldLine {
     WorldLine::new(
         from.to_array(),
         to.to_array(),

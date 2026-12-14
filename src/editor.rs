@@ -69,6 +69,8 @@ pub enum Effect {
     Hide,
     /// Show the recordings browser.
     Browser,
+    /// Tell the free camera's new speed, in blocks a second.
+    ShowSpeed(f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
