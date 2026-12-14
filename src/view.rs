@@ -147,6 +147,42 @@ pub fn replay_line(state: &ReplayState) -> Line {
     ("replay_studio.replay.position", args)
 }
 
+/// The line under the list for the recording the pointer is over: when, where and on which
+/// version it was recorded. The time is UTC: a wasm mod has no time zone.
+pub fn details_line(info: &RecordingInfo) -> Line {
+    let date = date_utc(info.date);
+    if info.singleplayer {
+        let args = vec![date, info.version.clone()];
+        ("replay_studio.details.singleplayer", args)
+    } else if info.server.is_empty() {
+        ("replay_studio.details.unknown", vec![date])
+    } else {
+        let args = vec![date, info.server.clone(), info.version.clone()];
+        ("replay_studio.details.server", args)
+    }
+}
+
+/// `yyyy-mm-dd hh:mm` in UTC for a time in ms since the Unix epoch.
+pub fn date_utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Days to a civil date (Howard Hinnant's `civil_from_days`), for days from 1970 on.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60
+    )
+}
+
 /// Fills a language template's placeholders as vanilla's `TranslatableContents` does: `%s` takes
 /// the next value, `%1$s` the first, `%%` is a percent sign. A missing value is left empty.
 pub fn fill(template: &str, args: &[String]) -> String {
@@ -321,6 +357,13 @@ mod tests {
         assert_eq!(pages(0, 6), 1);
         assert_eq!(pages(6, 6), 1);
         assert_eq!(pages(7, 6), 2);
+    }
+
+    #[test]
+    fn dates_read_in_utc() {
+        assert_eq!(date_utc(0), "1970-01-01 00:00");
+        assert_eq!(date_utc(1_797_245_436_000), "2026-12-14 10:50");
+        assert_eq!(date_utc(1_709_251_140_000), "2024-02-29 23:59");
     }
 
     #[test]
