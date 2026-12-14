@@ -331,12 +331,16 @@ impl ReplayStudio {
         let project = &editor.project;
         let data = (*project != Project::default()).then(|| project.bytes());
         state.unsaved_since = None;
-        if let Err(e) = host.replay_write_mod_data(data) {
+        let key = match host.replay_write_mod_data(data) {
             // A replay that is gone has nothing to save into.
-            if !matches!(e, ReplayEditError::NotOpen) {
-                state.message = Some("replay_studio.error.save");
-            }
-        }
+            Ok(()) | Err(ReplayEditError::NotOpen) => return,
+            Err(ReplayEditError::Stale) => "replay_studio.error.save_stale",
+            Err(ReplayEditError::TooLarge) => "replay_studio.error.save_too_large",
+            Err(_) => "replay_studio.error.save",
+        };
+        state.message = Some(key);
+        // The path stays unsaved, and the next tick past the delay tries again.
+        state.unsaved_since = Some(host.millis());
     }
 }
 

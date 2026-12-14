@@ -66,5 +66,7 @@
   "replay_studio.timeline.sequence": "Sequence",
   "replay_studio.freecam.speed": "Freecam speed: %s blocks/s",
   "replay_studio.error.save": "The camera path could not be saved into the replay",
-  "replay_studio.error.marker": "The marker could not be added"
+  "replay_studio.error.marker": "The marker could not be added",
+  "replay_studio.error.save_stale": "The built-in Studio has unsaved camera edits for this replay; close them there first",
+  "replay_studio.error.save_too_large": "The camera path is too large to save into the replay"
 }
