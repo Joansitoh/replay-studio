@@ -4,11 +4,16 @@ The replay editor for [Horizon](https://github.com/horizon-rust/horizon), as a s
 (`kind = "mod"`). Recording, `.mcpr` files and playback stay in the game; this mod drives them through the replay
 calls of `horizon-mod-api` and draws the editor: recordings browser, timeline, free camera and camera paths.
 
-Work in progress. F8 (rebindable in Controls) opens the studio screen: the recordings browser (open a recording,
-the recordings folder), record and stop, and while a replay plays, pause, seek by 10 s, speed and close. The
-timeline, free camera and camera paths arrive in later steps, tracked in
-[horizon-rust/horizon#15406](https://github.com/horizon-rust/horizon/issues/15406) and
-[#18628](https://github.com/horizon-rust/horizon/issues/18628).
+Work in progress, tracked in [horizon-rust/horizon#15406](https://github.com/horizon-rust/horizon/issues/15406)
+and [#18628](https://github.com/horizon-rust/horizon/issues/18628).
+
+- **F8** (rebindable in Controls) opens the recordings browser: open a recording, the recordings folder, record and
+  stop.
+- **A replay** opens the editor over it, as the built-in Studio's: the top bar (File, Camera, View), the timeline
+  (transport, clock, speed, ruler, scenes, keyframes, markers), the free camera (WASD, Space and Shift, Control to
+  go faster, the wheel for speed, the right button to look) and camera paths (keyframes, lock to spline), saved in
+  the replay in the built-in Studio's format. Shortcuts: F free camera, K keyframe, Delete, L lock, M marker, T
+  timeline, Home back to the player, P or F8 hides the editor, Esc closes the replay.
 
 ## Build
 
@@ -22,4 +27,6 @@ cargo horizon-mod build --wasm
 
 ## Licence
 
-MIT.
+MIT. The camera path, free camera and editor layout (`src/spline.rs`, `src/freecam.rs`, `src/editor.rs`) are ported
+from Horizon's built-in Studio, from code Horizon published under the MIT licence: Copyright (c) 2026 Ludovic Marie
+and the Horizon contributors.
