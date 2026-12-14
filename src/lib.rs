@@ -1,18 +1,27 @@
 //! Replay Studio: the replay editor, as a sandboxed Horizon mod.
 //!
 //! Recording, `.mcpr` files and playback stay in the game; the mod drives them through the replay
-//! calls of `horizon-mod-api` and draws the editor on top. This version is its first step: a
-//! screen (F8) with the recordings browser, record and stop, and the playback controls (pause,
-//! seek, speed, close). The timeline, free camera and camera paths arrive in later steps.
+//! calls of `horizon-mod-api` and draws the editor on top. F8 opens the recordings browser
+//! (record and stop, open a replay); a replay opens the editor over it: the top bar, the timeline,
+//! the free camera and camera paths, saved in the replay as the built-in Studio saves them.
 
+mod editor;
+mod freecam;
+mod spline;
 mod view;
 
+use editor::{Editor, Effect, Project};
+use glam::DVec3;
 use mod_api::client::widgets::{Button, Outcome, WidgetId, Widgets};
 use mod_api::{
-    ClientHost, ClientTickPreEvent, Flow, Hooks, KeyConflictContext, KeyRegistration,
-    RecordingError, RecordingInfo, Registrar, RegistrationContext, ReplayClosedEvent, ReplayError,
-    ReplayOpenFailedEvent, ReplayOpenedEvent, ScreenKeyPressedPreEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenRenderPostEvent,
+    CameraDetachedEvent, CameraPoseEvent, CameraRollEvent, ClientHost, ClientTickPreEvent,
+    ComputeFovEvent, Flow, Hooks, KeyConflictContext, KeyRegistration, PlayerTurnEvent,
+    RecordingError, RecordingInfo, Registrar, RegistrationContext, RenderHandEvent,
+    ReplayAdvancedEvent, ReplayClosedEvent, ReplayEditError, ReplayError, ReplayOpenFailedEvent,
+    ReplayOpenedEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
+    ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
+    ScreenRenderPostEvent, ScreenTransparentBackgroundEvent, SubmitCustomGeometryEvent, Text,
+    WorldDepth, WorldLine,
 };
 use std::sync::Mutex;
 use view::{Action, Input, Slot};
@@ -84,7 +93,30 @@ struct State {
     rows: usize,
     /// Whether the last tick saw a recording being finalized.
     finalizing: bool,
+    /// The editor of the open replay.
+    editor: Option<Editor>,
+    /// What the editor asked, for the next client tick.
+    effects: Vec<Effect>,
+    /// The screen shows the recordings browser over the replay instead of the editor's bars.
+    browsing: bool,
+    /// Open the editor's screen as soon as no other screen is in the way.
+    show_editor: bool,
+    /// When the camera path last changed without being written into the replay.
+    unsaved_since: Option<u64>,
+    /// The view the game placed this frame, before the free camera replaced it: the player's.
+    view: Option<([f64; 3], f32, f32)>,
+    /// The game's field of view this frame, before the free camera's.
+    fov: f32,
+    /// The screen's size in GUI pixels, as last drawn.
+    size: [f32; 2],
+    /// When the free camera last moved, for its flight.
+    last_frame: Option<u64>,
+    /// The grabbed pointer's summed motion as last read, for mouse look.
+    motion: Option<[f64; 2]>,
 }
+
+/// How long an edit waits before it is written into the replay, so a run of edits writes once.
+const SAVE_DELAY_MS: u64 = 2000;
 
 #[derive(Default)]
 struct ReplayStudio(Mutex<State>);
@@ -99,7 +131,11 @@ impl ReplayStudio {
         if host.mod_screen() != Some(ID) {
             return Flow::Continue;
         }
-        let mut state = self.state();
+        let mut guard = self.state();
+        let state = &mut *guard;
+        if state.editing() {
+            return Flow::Continue;
+        }
         let outcome = input(&mut state.screen.widgets);
         if let Outcome::Pressed(id) = outcome
             && let Some(action) = state.screen.action(id)
@@ -168,11 +204,144 @@ impl ReplayStudio {
             }
             Action::CloseReplay => host.replay_close().map_err(replay_error),
             Action::Done => {
-                host.mod_screen_close(ID);
+                if state.editor.is_some() {
+                    state.browsing = false;
+                } else {
+                    host.mod_screen_close(ID);
+                }
                 Ok(())
             }
         };
         state.message = result.err();
+    }
+
+    /// Does what the editor asked, with the tick's host.
+    fn apply(&self, host: &mut dyn ClientHost, state: &mut State, effect: Effect) {
+        let now = host.millis();
+        let player_view = state.view;
+        let fov = state.fov;
+        let Some(editor) = state.editor.as_mut() else {
+            return;
+        };
+        let start_freecam = |editor: &mut Editor| {
+            let (position, yaw, pitch) = player_view.unwrap_or(([0.0; 3], 0.0, 0.0));
+            editor
+                .freecam
+                .activate(DVec3::from_array(position), yaw, pitch, fov);
+        };
+        let result: Result<(), &'static str> = match effect {
+            Effect::Seek(to) => host.replay_seek(to).map_err(replay_error),
+            Effect::Pause => host.replay_pause().map_err(replay_error),
+            Effect::Resume => host.replay_resume().map_err(replay_error),
+            Effect::SetSpeed(speed) => host.replay_set_speed(speed).map_err(replay_error),
+            Effect::OpenFolder => {
+                if host.open_recordings_folder() {
+                    Ok(())
+                } else {
+                    Err("replay_studio.error.folder")
+                }
+            }
+            Effect::AddMarker => {
+                let template = translated(host, "replay_studio.timeline.marker");
+                let label = view::fill(&template, &[(editor.markers.len() + 1).to_string()]);
+                match host.replay_add_marker(&label) {
+                    Ok(_) => {
+                        editor.markers = host.replay_markers().unwrap_or_default();
+                        Ok(())
+                    }
+                    Err(_) => Err("replay_studio.error.marker"),
+                }
+            }
+            Effect::ToggleFreecam => {
+                if editor.freecam.active {
+                    editor.freecam.deactivate();
+                    if editor.looking {
+                        editor.looking = false;
+                        host.mod_screen_grab_pointer(ID, false);
+                    }
+                } else {
+                    start_freecam(editor);
+                }
+                Ok(())
+            }
+            Effect::ResetToPlayer => {
+                start_freecam(editor);
+                Ok(())
+            }
+            Effect::AddKeyframe => {
+                if !editor.freecam.active {
+                    start_freecam(editor);
+                }
+                let keyframe = editor.freecam.keyframe(editor.position_ms);
+                let time = keyframe.time_ms;
+                editor.project.track.insert(keyframe);
+                editor.selected_keyframe = editor
+                    .project
+                    .track
+                    .keyframes
+                    .iter()
+                    .position(|k| k.time_ms == time);
+                state.unsaved_since.get_or_insert(now);
+                Ok(())
+            }
+            Effect::Save => {
+                state.unsaved_since.get_or_insert(now);
+                Ok(())
+            }
+            Effect::Grab(grab) => {
+                host.mod_screen_grab_pointer(ID, grab);
+                state.motion = host.mod_screen_mouse_motion(ID);
+                Ok(())
+            }
+            Effect::Hide => {
+                self.save(host, state);
+                host.mod_screen_close(ID);
+                Ok(())
+            }
+            Effect::Browser => {
+                state.browsing = true;
+                state.refresh = true;
+                Ok(())
+            }
+            Effect::CloseReplay => {
+                self.save(host, state);
+                host.replay_close().map_err(replay_error)
+            }
+        };
+        if let Err(key) = result {
+            state.message = Some(key);
+        }
+    }
+
+    /// Writes the camera path into the replay, if it changed since it was last written.
+    fn save(&self, host: &mut dyn ClientHost, state: &mut State) {
+        let (Some(editor), Some(_)) = (&state.editor, state.unsaved_since) else {
+            return;
+        };
+        let project = &editor.project;
+        let data = (*project != Project::default()).then(|| project.bytes());
+        state.unsaved_since = None;
+        if let Err(e) = host.replay_write_mod_data(data) {
+            // A replay that is gone has nothing to save into.
+            if !matches!(e, ReplayEditError::NotOpen) {
+                state.message = Some("replay_studio.error.save");
+            }
+        }
+    }
+}
+
+impl State {
+    /// The screen is the editor's, not the browser's.
+    fn editing(&self) -> bool {
+        self.editor.is_some() && !self.browsing
+    }
+
+    /// The free camera, when it is on.
+    fn freecam(&self) -> Option<&freecam::Freecam> {
+        self.editor
+            .as_ref()
+            .map(|e| &e.freecam)
+            .filter(|f| f.active)
     }
 }
 
@@ -220,10 +389,33 @@ impl Hooks for ReplayStudio {
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
-        let mut state = self.state();
-        if host.consume_click(ID, KEY_OPEN) && host.mod_screen_open(ID) {
-            state.refresh = true;
+        let mut guard = self.state();
+        let state = &mut *guard;
+        if host.consume_click(ID, KEY_OPEN) {
+            if state.editor.is_some() {
+                state.show_editor = true;
+            } else if host.mod_screen_open(ID) {
+                state.refresh = true;
+                state.message = None;
+            }
+        }
+        // A replay's editor opens once its world is in place, and again on the open key.
+        if state.show_editor && state.editor.is_some() && host.mod_screen_open(ID) {
+            state.show_editor = false;
+            state.browsing = false;
             state.message = None;
+        }
+        if let (Some(editor), Some(replay)) = (state.editor.as_mut(), host.replay_state()) {
+            editor.sync(&replay);
+        }
+        for effect in std::mem::take(&mut state.effects) {
+            self.apply(host, state, effect);
+        }
+        if state
+            .unsaved_since
+            .is_some_and(|t| host.millis().saturating_sub(t) >= SAVE_DELAY_MS)
+        {
+            self.save(host, state);
         }
         // A finished recording appears in the folder once its archive is written.
         let finalizing = host.recording_status().finalizing;
@@ -232,7 +424,7 @@ impl Hooks for ReplayStudio {
         }
         state.finalizing = finalizing;
         for action in std::mem::take(&mut state.pending) {
-            self.act(host, &mut state, action);
+            self.act(host, state, action);
         }
         if state.refresh {
             state.refresh = false;
@@ -243,15 +435,36 @@ impl Hooks for ReplayStudio {
         }
     }
 
-    fn replay_opened(&self, _: &mut dyn ClientHost, event: &mut ReplayOpenedEvent<'_>) {
-        let mut state = self.state();
+    fn replay_opened(&self, host: &mut dyn ClientHost, event: &mut ReplayOpenedEvent<'_>) {
+        let mut guard = self.state();
+        let state = &mut *guard;
         if event.request == state.request {
             state.request = 0;
+        }
+        let data = host.replay_read_mod_data().ok().flatten();
+        let mut editor = Editor::new(
+            event.duration_ms,
+            event.standalone,
+            Project::read(data.as_deref()),
+        );
+        editor.markers = host.replay_markers().unwrap_or_default();
+        state.editor = Some(editor);
+        state.unsaved_since = None;
+        state.browsing = false;
+        state.show_editor = true;
+    }
+
+    fn replay_advanced(&self, host: &mut dyn ClientHost, _: &mut ReplayAdvancedEvent) {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        if let (Some(editor), Some(replay)) = (state.editor.as_mut(), host.replay_state()) {
+            editor.sync(&replay);
         }
     }
 
     fn replay_open_failed(&self, _: &mut dyn ClientHost, event: &mut ReplayOpenFailedEvent<'_>) {
-        let mut state = self.state();
+        let mut guard = self.state();
+        let state = &mut *guard;
         if event.request == state.request {
             state.request = 0;
             state.message = Some(replay_error(event.error));
@@ -259,7 +472,15 @@ impl Hooks for ReplayStudio {
     }
 
     fn replay_closed(&self, _: &mut dyn ClientHost, _: &mut ReplayClosedEvent<'_>) {
-        self.state().refresh = true;
+        let mut guard = self.state();
+        let state = &mut *guard;
+        state.refresh = true;
+        state.editor = None;
+        state.effects.clear();
+        state.browsing = false;
+        state.show_editor = false;
+        state.unsaved_since = None;
+        state.last_frame = None;
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
@@ -267,9 +488,22 @@ impl Hooks for ReplayStudio {
             return;
         }
         let [width, height] = event.draw.size();
+        let mut guard = self.state();
+        let state = &mut *guard;
+        state.size = [width, height];
+        if state.editing() {
+            if let Some(editor) = &state.editor {
+                editor.draw(host, &mut *event.draw, event.screen.mouse);
+            }
+            if let Some(key) = state.message {
+                let text = translated(host, key);
+                let y = height - editor::TIMELINE_H - 12.0;
+                event.draw.text(&text, [6.0, y], 0xFFFF_6060, true);
+            }
+            return;
+        }
         let replay = host.replay_state();
         let recording = host.recording_status();
-        let mut state = self.state();
         state.rows = view::page_rows(height, replay.is_some());
         state.page = state
             .page
@@ -321,6 +555,20 @@ impl Hooks for ReplayStudio {
         event: &mut ScreenMouseButtonPressedPreEvent<'_>,
     ) -> Flow {
         let (at, button, modifiers) = (event.screen.mouse, event.button, event.modifiers);
+        if host.mod_screen() == Some(ID) {
+            let mut guard = self.state();
+            let state = &mut *guard;
+            if state.editing() {
+                let [w, h] = state.size;
+                let Some(editor) = state.editor.as_mut() else {
+                    return Flow::Continue;
+                };
+                let (taken, effects) = editor.mouse_pressed(at, button, w, h);
+                state.message = None;
+                state.effects.extend(effects);
+                return if taken { Flow::Cancel } else { Flow::Continue };
+            }
+        }
         self.input(host, |w| w.mouse_pressed(host, at, button, modifiers))
     }
 
@@ -330,7 +578,191 @@ impl Hooks for ReplayStudio {
         event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
     ) -> Flow {
         let button = event.button;
+        if host.mod_screen() == Some(ID) {
+            let mut guard = self.state();
+            let state = &mut *guard;
+            let browsing = state.browsing;
+            if let Some(editor) = state.editor.as_mut().filter(|_| !browsing) {
+                let effects = editor.mouse_released(button);
+                state.effects.extend(effects);
+                return Flow::Cancel;
+            }
+        }
         self.input(host, |w| w.mouse_released(button))
+    }
+
+    fn screen_mouse_dragged_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseDraggedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(ID) {
+            return Flow::Continue;
+        }
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let (width, browsing) = (state.size[0], state.browsing);
+        match state.editor.as_mut().filter(|_| !browsing) {
+            Some(editor) if editor.mouse_dragged(event.screen.mouse, width) => Flow::Cancel,
+            _ => Flow::Continue,
+        }
+    }
+
+    fn screen_mouse_scrolled_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseScrolledPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(ID) {
+            return Flow::Continue;
+        }
+        let mut guard = self.state();
+        let state = &mut *guard;
+        if !state.editing() {
+            return Flow::Continue;
+        }
+        if let Some(editor) = state.editor.as_mut().filter(|e| e.freecam.active) {
+            let steps = event.scroll[1].signum() as i32;
+            editor.freecam.adjust_speed(steps);
+            let speed = format!("{:.1}", editor.freecam.speed);
+            let template = translated(host, "replay_studio.freecam.speed");
+            let _ = host.show_action_bar(Text::literal(view::fill(&template, &[speed])));
+        }
+        Flow::Cancel
+    }
+
+    fn screen_transparent_background(
+        &self,
+        host: &dyn ClientHost,
+        _: &mut ScreenTransparentBackgroundEvent<'_>,
+    ) -> Flow {
+        // The editor leaves the picture clear: no dark veil over the replay.
+        if host.mod_screen() == Some(ID) && self.state().editing() {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn camera_pose(&self, host: &dyn ClientHost, event: &mut CameraPoseEvent<'_>) {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        state.view = Some((*event.position, event.yaw, event.pitch));
+        let now = host.millis();
+        let seconds = state
+            .last_frame
+            .map_or(0.0, |t| now.saturating_sub(t) as f64 / 1000.0)
+            .min(0.1);
+        state.last_frame = Some(now);
+        let looking = state.editor.as_ref().is_some_and(|e| e.looking);
+        let turn = if looking {
+            let motion = host.mod_screen_mouse_motion(ID);
+            let turn = match (state.motion, motion) {
+                (Some(a), Some(b)) => [b[0] - a[0], b[1] - a[1]],
+                _ => [0.0; 2],
+            };
+            state.motion = motion;
+            turn
+        } else {
+            [0.0; 2]
+        };
+        // The keys fly the camera over the editor or with no screen open, not under a menu.
+        let flying = match host.mod_screen() {
+            Some(id) => id == ID && state.editing(),
+            None => host.current_screen().is_none(),
+        };
+        let replay = host.replay_state();
+        let Some(editor) = state.editor.as_mut().filter(|e| e.freecam.active) else {
+            return;
+        };
+        if editor.freecam.locked_to_path {
+            if let Some(replay) = &replay {
+                editor.position_ms = replay.position_ms;
+            }
+            editor.follow_path();
+        } else {
+            let degrees = freecam::DEGREES_PER_MOTION as f32;
+            editor
+                .freecam
+                .turn(turn[0] as f32 * degrees, turn[1] as f32 * degrees);
+            if flying {
+                let key = |name: &str| host.is_key_down(name);
+                let axis = |plus: bool, minus: bool| f64::from(plus as u8) - f64::from(minus as u8);
+                let forward = axis(key("key.keyboard.w"), key("key.keyboard.s"));
+                let strafe = axis(key("key.keyboard.d"), key("key.keyboard.a"));
+                let vertical = axis(
+                    key("key.keyboard.space") || key("key.keyboard.e"),
+                    key("key.keyboard.left.shift") || key("key.keyboard.q"),
+                );
+                let boost = key("key.keyboard.left.control") || key("key.keyboard.right.control");
+                editor
+                    .freecam
+                    .fly(forward, strafe, vertical, boost, seconds);
+            }
+        }
+        *event.position = editor.freecam.position.to_array();
+        event.yaw = editor.freecam.yaw;
+        event.pitch = editor.freecam.pitch;
+    }
+
+    fn camera_roll(&self, _: &dyn ClientHost, event: &mut CameraRollEvent) {
+        if let Some(freecam) = self.state().freecam() {
+            event.roll = freecam.roll;
+        }
+    }
+
+    fn compute_fov(&self, _: &dyn ClientHost, event: &mut ComputeFovEvent) {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        state.fov = event.degrees;
+        if let Some(freecam) = state.freecam() {
+            event.degrees = freecam.fov;
+        }
+    }
+
+    fn render_hand(&self, _: &dyn ClientHost, _: &mut RenderHandEvent<'_, '_>) -> Flow {
+        if self.state().freecam().is_some() {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn camera_detached(&self, _: &dyn ClientHost, _: &mut CameraDetachedEvent) -> Option<bool> {
+        // The recorded player is drawn while the camera flies away from them.
+        self.state().freecam().map(|_| true)
+    }
+
+    fn player_turn(&self, _: &dyn ClientHost, event: &mut PlayerTurnEvent) -> Flow {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let Some(editor) = state.editor.as_mut().filter(|e| e.freecam.active) else {
+            return Flow::Continue;
+        };
+        let degrees = freecam::DEGREES_PER_MOTION;
+        editor
+            .freecam
+            .turn((event.xo * degrees) as f32, (event.yo * degrees) as f32);
+        Flow::Cancel
+    }
+
+    fn submit_custom_geometry(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut SubmitCustomGeometryEvent<'_>,
+    ) {
+        // The path shows while the editor is on screen; a hidden editor leaves the picture clean.
+        if host.mod_screen() != Some(ID) {
+            return;
+        }
+        let state = self.state();
+        let Some(editor) = state.editor.as_ref().filter(|_| !state.browsing) else {
+            return;
+        };
+        let lines = path_lines(editor);
+        if !lines.is_empty() {
+            let _ = event.draw.lines(&lines);
+        }
     }
 
     fn screen_key_pressed_pre(
@@ -344,10 +776,79 @@ impl Hooks for ReplayStudio {
                 .mod_key(ID, KEY_OPEN)
                 .is_some_and(|(key, _)| key == event.key)
         {
-            self.state().pending.push(Action::Done);
+            let mut guard = self.state();
+            let state = &mut *guard;
+            if state.editing() {
+                state.effects.push(Effect::Hide);
+            } else {
+                state.pending.push(Action::Done);
+            }
             return Flow::Cancel;
+        }
+        if host.mod_screen() == Some(ID) {
+            let mut guard = self.state();
+            let state = &mut *guard;
+            if state.editing() {
+                if event.repeat {
+                    return Flow::Cancel;
+                }
+                let Some(editor) = state.editor.as_mut() else {
+                    return Flow::Continue;
+                };
+                // Escape closes an open menu before it exits.
+                if event.key == "key.keyboard.escape" && editor.open_menu.take().is_some() {
+                    return Flow::Cancel;
+                }
+                if let Some(effects) = editor.key(event.key) {
+                    state.effects.extend(effects);
+                    return Flow::Cancel;
+                }
+                return Flow::Continue;
+            }
         }
         let (key, modifiers) = (event.key, event.modifiers);
         self.input(host, |w| w.key_pressed(host, key, modifiers))
     }
+}
+
+/// The camera path in the world: the spline through the keyframes, and each keyframe's view.
+fn path_lines(editor: &Editor) -> Vec<WorldLine> {
+    const PATH: u32 = 0xFFFF_D700;
+    const VIEW: u32 = 0xFF40_E0D0;
+    const SELECTED: u32 = 0xFFFF_4500;
+    const NOTCH: u32 = 0xFFFF_FFFF;
+    const MAX_LINES: usize = 4096;
+    let keys = &editor.project.track.keyframes;
+    let mut lines = Vec::new();
+    if keys.len() >= 2 {
+        let span = keys[keys.len() - 1].time_ms - keys[0].time_ms;
+        // Enough samples for a smooth curve, few enough to leave room for every view.
+        let step = (span / 2000).max(50);
+        let points = editor.project.track.sample_path(step);
+        for pair in points.windows(2) {
+            lines.push(line(pair[0], pair[1], PATH));
+        }
+    }
+    for (i, k) in keys.iter().enumerate() {
+        let color = if editor.selected_keyframe == Some(i) {
+            SELECTED
+        } else {
+            VIEW
+        };
+        for (from, to, notch) in spline::frustum_lines(k) {
+            lines.push(line(from, to, if notch { NOTCH } else { color }));
+        }
+    }
+    lines.truncate(MAX_LINES);
+    lines
+}
+
+fn line(from: DVec3, to: DVec3, color: u32) -> WorldLine {
+    WorldLine::new(
+        from.to_array(),
+        to.to_array(),
+        color,
+        2.0,
+        WorldDepth::Tested,
+    )
 }
