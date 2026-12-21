@@ -1,6 +1,6 @@
 id = "replay_studio"
 name = "Replay Studio"
-version = "0.1.0"
+version = "0.1.1"
 description = "Record, browse and edit Horizon replays: recordings browser, timeline, free camera and camera paths."
 authors = ["Joansitoh"]
 license = "MIT"
